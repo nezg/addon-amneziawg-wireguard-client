@@ -4,6 +4,15 @@
 # The most simple HTTP API you've ever seen.
 # Provides status of WireGuard peers.
 # ==============================================================================
+# Query only fields used by the status API. The full dump includes secret keys.
+peer_rows() {
+    awk -F '\t' -v OFS='\t' '
+        FILENAME == ARGV[1] { endpoint[$1,$2]=$3; next }
+        FILENAME == ARGV[2] { rx[$1,$2]=$3; tx[$1,$2]=$4; next }
+        ($1,$2) in endpoint && ($1,$2) in rx { print $2, endpoint[$1,$2], $3, rx[$1,$2], tx[$1,$2] }
+    ' <(awg show all endpoints) <(awg show all transfer) <(awg show all latest-handshakes)
+}
+
 declare -a peers
 declare endpoint
 declare json
@@ -23,12 +32,12 @@ while true; do
     # Get information from wg
     peers=()
     while IFS=$'\t' read -r -a line; do
-        if [[ "${#line[@]}" -gt 6 ]]; then
-            endpoint="${line[3]}"
-            latest_handshake="${line[5]}"
-            public_key="${line[1]}"
-            transfer_rx="${line[6]}"
-            transfer_tx="${line[7]}"
+        if [[ "${#line[@]}" -eq 5 ]]; then
+            endpoint="${line[1]}"
+            latest_handshake="${line[2]}"
+            public_key="${line[0]}"
+            transfer_rx="${line[3]}"
+            transfer_tx="${line[4]}"
             filename=$(sha1sum <<< "${public_key}" | awk '{ print $1 }')
             if bashio::fs.file_exists "/var/lib/wireguard/${filename}"; then
                 name=$(<"/var/lib/wireguard/${filename}")
@@ -44,15 +53,9 @@ while true; do
             ping_loss=${ping_loss:=-1}
             ping_avg=${ping_avg:=-1}
 
-            for peer in $(bashio::config 'peers|keys'); do
-                if [[ ! $(bashio::config "peers[${peer}].name") = $name ]]; then
-                    continue
-                fi
-                if bashio::config.has_value "peers[${peer}].ping_address"; then
-                    ping $(bashio::config "peers[${peer}].ping_address") \
-                        -s 1024 -q -c 10 -W 1 >/tmp/awg-${filename} &
-                fi
-            done
+            while IFS= read -r ping_address; do
+                ping -s 1024 -q -c 10 -W 1 "$ping_address" > "/tmp/awg-${filename}" &
+            done < <(jq -r --arg name "$name" '.peers[]? | select(.name == $name) | .ping_address // empty' /data/options.json)
 
             peer=$(bashio::var.json \
                     'endpoint' "${endpoint}" \
@@ -69,7 +72,7 @@ while true; do
                 peers+=("^${peer}")
             fi
         fi
-    done <<< "$(awg show all dump)"
+    done < <(peer_rows)
 
     # Build final json content
     json="{}"

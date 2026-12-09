@@ -1,20 +1,79 @@
-#!/command/with-contenv bashio
+#!/command/with-contenv bash
+set -eu
+set -o pipefail
 
-declare interface
-
-s6-svc -O /run/service/wireguard
-
-bashio::log.info "Starting AmneziaWG client..."
-
+interface=wg0
+options=/data/options.json
+peer=$(jq -er '.client.peer.public_key' "$options")
+endpoint=$(jq -er '.client.peer.endpoint' "$options")
+address=$(jq -er '.client.address' "$options")
+mtu=$(jq -er '.client.mtu // 1280' "$options")
+owned=false
+sleep_pid=
 export WG_I_PREFER_BUGGY_USERSPACE_TO_POLISHED_KMOD=1
+export WG_ENDPOINT_RESOLUTION_RETRIES=2
 
-sed -i 's/cmd sysctl -q net\.ipv4\.conf\.all\.src_valid_mark=1/true/' \
-    "$(command -v awg-quick)"
+# The previous release could leave its kernel interface up after exiting.
+# Only claim a surviving link with this tunnel's address and single peer.
+matches_client() {
+    [[ "$(awg show "$interface" peers 2>/dev/null)" == "$peer" ]] &&
+        ip -o address show dev "$interface" |
+            awk -v cidr="$address" '{ split($4, a, "/"); if ($4 == cidr || a[1] == cidr) found=1 } END { exit !found }'
+}
 
-interface="wg0"
+stop() {
+    trap - TERM INT
+    if [[ -n "$sleep_pid" ]]; then kill "$sleep_pid" 2>/dev/null || true; fi
+    if [[ "$owned" == true ]] && matches_client; then
+        awg-quick down "$interface" >/dev/null 2>&1 || echo 'wg0 teardown did not complete.' >&2
+    fi
+    exit 0
+}
 
-echo "--- AmneziaWG client configuration ---"
-cat "/etc/amnezia/amneziawg/${interface}.conf"
-echo "---------------------------------------"
+pause() {
+    sleep "$1" &
+    sleep_pid=$!
+    wait "$sleep_pid"
+    sleep_pid=
+}
 
-exec awg-quick up "${interface}"
+trap stop TERM INT
+while true; do
+    if ! ip link show dev "$interface" >/dev/null 2>&1; then
+        owned=false
+        if ! awg-quick up "$interface" >/dev/null 2>&1; then
+            echo 'wg0 setup failed. Retrying in 15 seconds.' >&2
+            pause 15
+            continue
+        fi
+        owned=true
+        echo "wg0 connected locally (MTU $mtu). Waiting for the peer."
+    elif [[ "$owned" == false ]]; then
+        if ! matches_client; then
+            echo 'wg0 is in use by another configuration. Retrying in 30 seconds.' >&2
+            pause 30
+            continue
+        fi
+        # Reapply the saved settings and routes after an unclean previous stop.
+        if ! awg-quick down "$interface" >/dev/null 2>&1; then
+            echo 'Could not release the matching wg0. Retrying in 15 seconds.' >&2
+            pause 15
+        fi
+        continue
+    fi
+
+    if [[ -z "$(ip -o link show up dev "$interface")" ]] && matches_client; then
+        ip link set dev "$interface" up || echo 'Could not bring wg0 back up.' >&2
+    fi
+
+    # WireGuard retries handshakes itself. Re-resolve the configured endpoint
+    # after a stale handshake without interrupting the interface or its routes.
+    pause 60
+    handshake=$(awg show "$interface" latest-handshakes 2>/dev/null |
+        awk -v peer="$peer" '$1 == peer { print $2 }') || continue
+    if [[ "$handshake" =~ ^[0-9]+$ ]] && (( $(date +%s) - handshake >= 240 )); then
+        if ! awg set "$interface" peer "$peer" endpoint "$endpoint" >/dev/null 2>&1; then
+            echo 'wg0 endpoint unavailable. Will retry.' >&2
+        fi
+    fi
+done

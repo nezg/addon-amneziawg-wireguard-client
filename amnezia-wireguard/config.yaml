@@ -1,6 +1,6 @@
 ---
 name: AmneziaWG Client
-version: 0.1.8
+version: 0.1.9
 slug: wireguard_client
 description: AmneziaWG client for Home Assistant
 url: https://github.com/nezg/addon-amnezia-wireguard-client
@@ -20,6 +20,7 @@ map:
 
 options:
   client:
+    mtu: 1280
     address: CLIENT_VPN_IP/32
     dns:
       - 1.1.1.1
@@ -64,6 +65,7 @@ options:
 schema:
   log_level: list(trace|debug|info|notice|warning|error|fatal)?
   client:
+    mtu: int(1280,1420)?
     address: str
     dns:
       - str

@@ -1,5 +1,9 @@
 # AmneziaWG
 
+## Client MTU and reconnection
+
+Set `client.mtu` to an integer from 1280 to 1420 bytes. The default is 1280, including for profiles saved by older versions. Enable **Start on boot** in Home Assistant. The client retries failed startup, recreates a missing `wg0` and refreshes the peer endpoint in place after a stale handshake. Startup logs report the MTU and redact key material.
+
 AmneziaWG (AmneziaWireGuard) is a fork of the regular WireGuard-Go with the addition of functions to bypass blocking and reduce the likelihood of protocol detection. One of the key features of AmneziaWG is backward compatibility with WireGuard. This means that when using AmneziaWG, unless the configuration specifies specific parameters for protocol obfuscation, it will act as a standard WireGuard.
 
 What's special?
@@ -244,7 +248,9 @@ iptables -D FORWARD -o %i -j ACCEPT
 iptables -t nat -D POSTROUTING -o eth0 -j MASQUERADE
 ```
 
-### Option: `server.mtu` _(optional)_
+### Upstream server option `server.mtu`
+
+In this client add-on use `client.mtu`, described above.
 
 The MTU is automatically determined from the endpoint addresses or the
 system default route, which is usually a sane choice.

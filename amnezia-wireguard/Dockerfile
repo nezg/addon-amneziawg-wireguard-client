@@ -49,6 +49,9 @@ RUN \
         .build-dependencies \
         go
 
+# HAOS owns this read-only host sysctl. Keep the existing add-on behaviour.
+RUN sed -i 's/cmd sysctl -q net\.ipv4\.conf\.all\.src_valid_mark=1/true/' "$(command -v awg-quick)"
+
 # Copy root filesystem
 COPY rootfs /
 

@@ -50,6 +50,8 @@ The add-on accepts the AmneziaWG parameters required by the client configuration
 
 The tunnel interface is created automatically as **`wg0`**.
 
+`client.mtu` defaults to **1280** and accepts integers from **1280 to 1420**. Existing configurations without the option use 1280 on upgrade. The client retries tunnel setup if networking is unavailable at boot, recreates a missing interface, and re-resolves the peer endpoint after a stale handshake. Turn on **Start on boot** in Home Assistant for startup after a host restart.
+
 For a full-tunnel connection, use:
 ```text
 AllowedIPs = 0.0.0.0/0, ::/0
