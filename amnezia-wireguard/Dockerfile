@@ -13,10 +13,12 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 # Sync base packages with current repo state
 RUN apk update && apk upgrade --available && rm -rf /var/cache/apk/*
 
-# Setup base
+# Replace the base image's exact musl pin before build-base pulls musl-dev.
+# Both packages must come from the same Alpine revision.
 # hadolint ignore=DL3003
 RUN \
-    apk add --no-cache --virtual .build-dependencies \
+    apk add --no-cache --upgrade musl \
+    && apk add --no-cache --virtual .build-dependencies \
         build-base \
         linux-headers \
         git \
