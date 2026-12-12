@@ -4,6 +4,10 @@
 
 Set `client.mtu` to an integer from 1280 to 1420 bytes. The default is 1280, including for profiles saved by older versions. Enable **Start on boot** in Home Assistant. The client retries failed startup, recreates a missing `wg0` and refreshes the peer endpoint in place after a stale handshake. Startup logs report the MTU and redact key material.
 
+The client checks the handshake once a minute. A missing first handshake or one at least four minutes old triggers an endpoint refresh. Longer rekey and keepalive intervals extend the age threshold. DNS failures leave the existing session in place while the client retries.
+
+With a positive persistent keepalive, four stale checks with successful endpoint refreshes trigger a peer reset and a request for a new local UDP port. The interface, routes and routing mark stay in place. During a prolonged outage the next attempts wait for eight and then sixteen stale checks. A fresh handshake restores the initial interval. With keepalive disabled, an idle tunnel only gets endpoint refreshes.
+
 AmneziaWG (AmneziaWireGuard) is a fork of the regular WireGuard-Go with the addition of functions to bypass blocking and reduce the likelihood of protocol detection. One of the key features of AmneziaWG is backward compatibility with WireGuard. This means that when using AmneziaWG, unless the configuration specifies specific parameters for protocol obfuscation, it will act as a standard WireGuard.
 
 What's special?
