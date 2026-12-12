@@ -83,6 +83,117 @@ awg() {
             "peer-a\t127.0.0.1:9876\t13\t7\t9",
         ])
 
+    def run_watchdog(self, samples, keepalive="25-35", mark="0xca6c"):
+        options = json.loads(json.dumps(OPTIONS))
+        options["client"]["peer"]["persistent_keepalive"] = keepalive
+        self.options.write_text(json.dumps(options))
+        (self.tmp / "samples").write_text("\n".join(samples) + "\n")
+        (self.tmp / "events").write_text("")
+        (self.tmp / "tick").write_text("0")
+        scripts = {
+            "sleep": """
+tick=$(($(cat tick) + 1))
+echo "$tick" > tick
+sed -n "${tick}p" samples > sample
+if [ ! -s sample ]; then kill -TERM "$PPID"; fi
+""",
+            "ip": """
+case "$*" in
+  'link show dev wg0') test -e link ;;
+  '-o link show up dev wg0') echo UP ;;
+  '-o address show dev wg0') echo '1: wg0 inet 192.0.2.1/32' ;;
+  *) exit 1 ;;
+esac
+""",
+            "awg-quick": """
+case "$1" in
+  up) touch link; echo up >> events ;;
+  down) rm -f link; echo down >> events ;;
+  strip)
+    if grep -q strip_error sample; then echo test-private >&2; exit 1; fi
+    printf '%s\\n' '[Interface]' 'PrivateKey = test-private' '[Peer]' \\
+      'PublicKey = test-public' 'PresharedKey = test-preshared' \\
+      'Endpoint = example.invalid:51820' "PersistentKeepalive = $KEEPALIVE"
+    ;;
+  *) exit 1 ;;
+esac
+""",
+            "awg": """
+sample=$(cat sample)
+case "$*" in
+  'show wg0 peers')
+    if [ "$sample" = foreign ]; then echo other; else echo test-public; fi ;;
+  'show wg0 latest-handshakes')
+    case "$sample" in
+      error) exit 1 ;;
+      invalid) echo 'test-public invalid' ;;
+      fresh) echo "test-public $(date +%s)" ;;
+      recent) echo "test-public $(($(date +%s) - 300))" ;;
+      zero) echo 'test-public 0' ;;
+      *) echo 'test-public 1' ;;
+    esac ;;
+  'show wg0 fwmark') echo "$MARK" ;;
+  'set wg0 peer test-public endpoint example.invalid:51820')
+    echo "resolve $(cat tick)" >> events
+    if [ "$sample" = recovered ]; then echo fresh > sample; fi
+    if [ "$sample" = dns_error ]; then echo test-private >&2; exit 1; fi ;;
+  'setconf wg0 /dev/stdin')
+    cat > applied
+    echo "reset $(cat tick)" >> events
+    if [ "$sample" = apply_error ]; then echo test-private >&2; exit 1; fi ;;
+  *) exit 1 ;;
+esac
+""",
+        }
+        for name, body in scripts.items():
+            path = self.tmp / name
+            path.write_text("#!/bin/sh\n" + body)
+            path.chmod(0o700)
+        result = subprocess.run(
+            ["bash", "-c", self.entrypoint("etc/services.d/wireguard/run")],
+            cwd=self.tmp, timeout=10, capture_output=True, text=True, check=True,
+            env={**os.environ, "PATH": f"{self.tmp}:{os.environ['PATH']}",
+                 "MARK": mark, "KEEPALIVE": keepalive},
+        )
+        for key in ("test-private", "test-public", "test-preshared"):
+            self.assertNotIn(key, result.stdout + result.stderr)
+        events = (self.tmp / "events").read_text().splitlines()
+        self.assertEqual(events[0], "up")
+        self.assertEqual(events[-1], "down")
+        self.assertEqual(events.count("down"), 1)
+        return events[1:-1]
+
+    def test_stalled_peer_recovery_and_backoff(self):
+        events = self.run_watchdog(["stale"] * 4 + ["zero"] * 13 + ["fresh"] + ["stale"] * 4)
+        resets = [event for event in events if event.startswith("reset")]
+        self.assertEqual(resets, ["reset 4", "reset 12", "reset 22"])
+        self.assertIn("resolve 1", events)
+        self.assertNotIn("resolve 18", events)
+        config = (self.tmp / "applied").read_text().splitlines()
+        for line in ("FwMark = 0xca6c", "ListenPort = 0", "PrivateKey = test-private",
+                     "PresharedKey = test-preshared", "Endpoint = example.invalid:51820",
+                     "PersistentKeepalive = 25-35"):
+            self.assertIn(line, config)
+
+    def test_no_handshake_at_boot_and_failed_attempt(self):
+        events = self.run_watchdog(["zero"] * 3 + ["apply_error"] + ["zero"] * 8, mark="off")
+        self.assertIn("reset 4", events)
+        self.assertIn("reset 12", events)
+        self.assertIn("FwMark = off\n", (self.tmp / "applied").read_text())
+
+    def test_safe_watchdog_skips(self):
+        for keepalive in ("0", "off", ""):
+            with self.subTest(keepalive=keepalive):
+                events = self.run_watchdog(["stale"] * 5, keepalive)
+                self.assertFalse(any(event.startswith("reset") for event in events))
+        self.assertEqual(self.run_watchdog(["recent"] * 5, "150-180"), [])
+        for issue in ("fresh", "recovered", "error", "invalid", "foreign", "dns_error", "strip_error"):
+            with self.subTest(issue=issue):
+                events = self.run_watchdog(["stale"] * 3 + [issue] + ["fresh"])
+                self.assertFalse(any(event.startswith("reset") for event in events))
+                if issue == "foreign":
+                    self.assertNotIn("resolve 4", events)
+
     def test_reconnect_and_clean_shutdown(self):
         scripts = {
             "sleep": "exec /bin/sleep 0.02",

@@ -8,10 +8,25 @@ peer=$(jq -er '.client.peer.public_key' "$options")
 endpoint=$(jq -er '.client.peer.endpoint' "$options")
 address=$(jq -er '.client.address' "$options")
 mtu=$(jq -er '.client.mtu // 1280' "$options")
+keepalive=$(jq -r '.client.peer.persistent_keepalive // ""' "$options")
+rekey=$(jq -r '.client.rekey_after_time // "120"' "$options")
+rekey=${rekey:-120}
 owned=false
 sleep_pid=
 export WG_I_PREFER_BUGGY_USERSPACE_TO_POLISHED_KMOD=1
 export WG_ENDPOINT_RESOLUTION_RETRIES=2
+
+# An idle peer can legitimately go without handshakes. Only reset sessions
+# with a positive keepalive, allowing for the longest configured intervals.
+reset_enabled=false
+stale_after=240
+if [[ "$keepalive" =~ ^[0-9]{1,5}(-[0-9]{1,5})?$ && "$rekey" =~ ^[0-9]{1,5}(-[0-9]{1,5})?$ ]]; then
+    if (( 10#${keepalive%%-*} > 0 )); then
+        reset_enabled=true
+        window=$((10#${rekey##*-} + 2 * 10#${keepalive##*-} + 30))
+        if (( window > stale_after )); then stale_after=$window; fi
+    fi
+fi
 
 # The previous release could leave its kernel interface up after exiting.
 # Only claim a surviving link with this tunnel's address and single peer.
@@ -37,6 +52,28 @@ pause() {
     sleep_pid=
 }
 
+reset_watchdog() {
+    stale_checks=0
+    retry_after=4
+}
+
+latest_handshake() {
+    awg show "$interface" latest-handshakes 2>/dev/null |
+        awk -v peer="$peer" '$1 == peer { print $2 }'
+}
+
+# Keep the link and its routes in place. setconf replaces the peer and
+# clears an omitted fwmark, so carry over awg-quick's full-tunnel mark.
+restart_session() {
+    local mark config
+    mark=$(awg show "$interface" fwmark 2>/dev/null) || return 1
+    [[ "$mark" =~ ^(off|0x[[:xdigit:]]+)$ ]] || return 1
+    config=$(awg-quick strip "$interface" 2>/dev/null) || return 1
+    [[ "$config" == '[Interface]'$'\n'* && "$config" == *$'\n[Peer]\n'* ]] || return 1
+    printf '[Interface]\nFwMark = %s\nListenPort = 0\n%s\n' "$mark" "${config#*$'\n'}" |
+        timeout -k 5 30 awg setconf "$interface" /dev/stdin >/dev/null 2>&1
+}
+
 trap stop TERM INT
 while true; do
     if ! ip link show dev "$interface" >/dev/null 2>&1; then
@@ -47,6 +84,7 @@ while true; do
             continue
         fi
         owned=true
+        reset_watchdog
         echo "wg0 connected locally (MTU $mtu). Waiting for the peer."
     elif [[ "$owned" == false ]]; then
         if ! matches_client; then
@@ -66,14 +104,38 @@ while true; do
         ip link set dev "$interface" up || echo 'Could not bring wg0 back up.' >&2
     fi
 
-    # WireGuard retries handshakes itself. Re-resolve the configured endpoint
-    # after a stale handshake without interrupting the interface or its routes.
     pause 60
-    handshake=$(awg show "$interface" latest-handshakes 2>/dev/null |
-        awk -v peer="$peer" '$1 == peer { print $2 }') || continue
-    if [[ "$handshake" =~ ^[0-9]+$ ]] && (( $(date +%s) - handshake >= 240 )); then
-        if ! awg set "$interface" peer "$peer" endpoint "$endpoint" >/dev/null 2>&1; then
-            echo 'wg0 endpoint unavailable. Will retry.' >&2
+    if ! handshake=$(latest_handshake) ||
+        [[ ! "$handshake" =~ ^[0-9]+$ ]] || ! matches_client; then
+        stale_checks=0
+        continue
+    fi
+    if (( handshake > 0 && $(date +%s) - handshake < stale_after )); then
+        if (( retry_after > 4 )); then echo 'wg0 handshake restored.'; fi
+        reset_watchdog
+        continue
+    fi
+
+    # Try a DNS refresh first. A prolonged outage can outlast the peer's
+    # handshake retries even when the endpoint still resolves to the same IP.
+    if ! timeout -k 5 30 awg set "$interface" peer "$peer" endpoint "$endpoint" >/dev/null 2>&1; then
+        echo 'wg0 endpoint unavailable. Will retry.' >&2
+        continue
+    fi
+    if [[ "$reset_enabled" == false ]]; then continue; fi
+    stale_checks=$((stale_checks + 1))
+    if (( stale_checks >= retry_after )); then
+        # A handshake may have completed while DNS was resolving.
+        if ! matches_client || [[ "$(latest_handshake)" != "$handshake" ]]; then
+            stale_checks=0
+            continue
         fi
+        if restart_session; then
+            echo 'wg0 peer reinitialized on a new local port. Waiting for a handshake.'
+        else
+            echo 'wg0 peer recovery failed. Will retry.' >&2
+        fi
+        stale_checks=0
+        if (( retry_after < 16 )); then retry_after=$((retry_after * 2)); fi
     fi
 done
